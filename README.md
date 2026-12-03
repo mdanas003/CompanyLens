@@ -144,6 +144,14 @@ CompanyLens/
 ├── prompts.py
 ├── researcher.py
 ├── models.py
+├── selection.py        # guards around LLM link selection + keyword fallback
+├── grounding.py        # citation / number grounding checks
+│
+├── tests/              # pytest suite (offline, no LLM needed)
+├── eval/               # live evaluation on real company websites
+│   ├── run_eval.py
+│   ├── sites.txt
+│   └── results/
 │
 ├── output/
 │   └── .gitkeep
@@ -174,6 +182,12 @@ Contains the system and user prompts used for link selection and company profile
 
 **`researcher.py`**  
 Orchestrates the research pipeline: homepage scraping, link discovery, LLM-based page selection, selected-page scraping, and research aggregation.
+
+**`selection.py`**  
+Makes the LLM's page choice safe: keeps only URLs really found on the site (matched by canonical form, so `www.`, `http` or a trailing slash do not drop a good page), removes legal/login/cart pages, de-duplicates, and falls back to a keyword ranker when the model returns nothing usable.
+
+**`grounding.py`**  
+Checks the generated profile against the scraped research: every cited URL must be a scraped source and every number must appear in the source text. Anything else is listed in the run report for review.
 
 **`models.py`**  
 Defines the structured data models used throughout CompanyLens: `RelevantLink`, `PageContent`, and `CompanyResearch`.
@@ -250,8 +264,13 @@ OUTPUT_DIRECTORY=output
 ## Running the Application
 
 ```bash
-python app.py
+python app.py                                         # interactive
+python app.py --name "Hugging Face" --url huggingface.co
+python -m pytest -q                                   # tests (offline)
+python eval/run_eval.py                               # live evaluation (needs Ollama)
 ```
+
+Each run also writes `output/<company>_report.json` with the pages used, timings per stage, and the grounding check.
 
 Example:
 
@@ -361,6 +380,37 @@ Each scraped page remains associated with its original URL, allowing the final r
 ### Separation of Responsibilities
 
 The application separates website scraping, research orchestration, LLM communication, prompt management, and data modeling into independent modules.
+
+## Reliability and Evaluation
+
+`python eval/run_eval.py` runs the pipeline on the 25 public company websites in
+`eval/sites.txt` with Llama 3.2 (3B) on a local Ollama and saves every
+measurement to `eval/results/`. Results from 2026-12-03 (RTX 3050 laptop GPU):
+
+| Measure | Result |
+|---|---|
+| Sites processed | 24 of 25 (one site returned HTTP 403 to scripts) |
+| Internal links discovered | 1,515 |
+| URLs proposed by the LLM alone | 349, of which **46 (13%) did not exist on the site** and 11 were legal/login pages |
+| Sites where the LLM returned no usable JSON | 3 of 24 (handled by a retry, then the keyword fallback) |
+| Pages chosen by the guarded pipeline | 190: **0 invented, 0 junk**; 188 fetched successfully (98.9%) |
+| Pages kept vs. the original exact-match filter | 190 vs. 138 (+38%) |
+| Page fetching, sequential vs. 6 workers | 187 s vs. 55 s (**3.4x faster**) |
+| URLs cited in the generated profiles that are scraped sources | **23 of 23 (100%)** |
+| Numbers in the profiles found in the source text | **50 of 56 (89%)**; the rest are listed in each run report |
+| Median profile generation time | 12.7 s |
+
+`python -m pytest -q` runs 67 offline tests (URL handling, HTML parsing, LLM JSON
+parsing and retry, selection guards, the full pipeline with a fake site, and the
+grounding checks).
+
+### Fixed in this version
+- `PageContent` was not a dataclass, so `PageContent(url=..., content=...)` raised
+  `TypeError` and every run stopped after the homepage.
+- The homepage was downloaded twice; it is now fetched once for text and links.
+- `www.example.com` and `example.com` were treated as different sites.
+- Selected pages are fetched concurrently with retries and backoff.
+- `FORCE_IPV4=1` (default) avoids long stalls on networks with a broken IPv6 route.
 
 ## Future Extensions
 

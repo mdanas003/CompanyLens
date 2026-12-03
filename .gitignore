@@ -10,3 +10,5 @@ __pycache__/
 
 output/*
 !output/.gitkeep
+.pytest_cache/
+eval/results/full-run.log

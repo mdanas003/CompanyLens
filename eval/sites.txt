@@ -1,0 +1,26 @@
+# name, website  (public company sites used for the live evaluation)
+Anthropic, anthropic.com
+Hugging Face, huggingface.co
+Vercel, vercel.com
+Supabase, supabase.com
+Linear, linear.app
+PostHog, posthog.com
+Mistral AI, mistral.ai
+Cohere, cohere.com
+Stripe, stripe.com
+GitLab, about.gitlab.com
+Sentry, sentry.io
+Cal.com, cal.com
+Replit, replit.com
+LangChain, langchain.com
+Weaviate, weaviate.io
+Qdrant, qdrant.tech
+Zerodha, zerodha.com
+Razorpay, razorpay.com
+Postman, postman.com
+Elastic, elastic.co
+MongoDB, mongodb.com
+Cloudflare, cloudflare.com
+Databricks, databricks.com
+Pinecone, pinecone.io
+Freshworks, freshworks.com

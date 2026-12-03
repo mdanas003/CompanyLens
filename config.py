@@ -47,6 +47,20 @@ MAX_CONTEXT_CHARS = int(
 )
 
 
+FETCH_WORKERS = int(
+    os.getenv(
+        "FETCH_WORKERS",
+        "6"
+    )
+)
+
+
+FORCE_IPV4 = os.getenv(
+    "FORCE_IPV4",
+    "1"
+) == "1"
+
+
 # ---------------------------------------------------------
 # Output configuration
 # ---------------------------------------------------------
@@ -55,24 +69,3 @@ OUTPUT_DIRECTORY = os.getenv(
     "OUTPUT_DIRECTORY",
     "output"
 )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

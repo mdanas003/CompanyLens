@@ -1,172 +1,72 @@
-from models import (
-    CompanyResearch,
-    PageContent,
-    RelevantLink,
-)
-from scraper import (
-    fetch_website_contents,
-    fetch_website_links,
-)
-from llm import select_relevant_links
+"""Company research pipeline: crawl, select pages, aggregate context."""
 
-from config import (
-    MAX_CONTEXT_CHARS,
-    MAX_RELEVANT_PAGES,
-)
+from __future__ import annotations
+
+import time
+from typing import Callable
+
+from config import FETCH_WORKERS, MAX_CONTEXT_CHARS, MAX_RELEVANT_PAGES
+from llm import select_relevant_links
+from models import CompanyResearch, PageContent
+from scraper import fetch_page, fetch_pages
+from selection import guard_selection
 
 
 def research_company(
     company_name: str,
-    website: str
+    website: str,
+    selector: Callable[[str, str, list[str]], list[dict]] = select_relevant_links,
+    workers: int = FETCH_WORKERS,
+    log: Callable[[str], None] = print,
 ) -> CompanyResearch:
     """
-    Complete company research pipeline.
-
-    1. Scrape homepage
-    2. Discover links
-    3. Ask Llama to select relevant links
-    4. Scrape selected pages
-    5. Aggregate research
+    1. Fetch the homepage once (text + links)
+    2. Ask the LLM to pick relevant pages (JSON), then guard the choice
+    3. Fetch the selected pages concurrently
+    4. Aggregate the context within MAX_CONTEXT_CHARS
     """
+    timings: dict[str, float] = {}
+    t0 = time.perf_counter()
 
-    print(
-        "\n[1/4] Scraping company homepage..."
-    )
+    log("\n[1/3] Fetching the homepage...")
+    home = fetch_page(website)
+    if not home.ok or not home.content():
+        raise RuntimeError(f"Could not scrape the company homepage: {home.error}")
+    homepage = PageContent(url=website, content=home.content())
+    log(f"Found {len(home.links)} internal links.")
+    timings["homepage_s"] = time.perf_counter() - t0
 
-    homepage_content = fetch_website_contents(
-        website
-    )
+    log("[2/3] Selecting relevant company pages...")
+    t1 = time.perf_counter()
+    proposed = selector(company_name, website, home.links)
+    relevant = guard_selection(proposed, home.links, MAX_RELEVANT_PAGES)
+    timings["selection_s"] = time.perf_counter() - t1
+    log(f"Selected {len(relevant)} relevant pages.")
+    for link in relevant:
+        log(f"  - {link.link_type} [{link.selected_by}]: {link.url}")
 
-    if not homepage_content:
+    log("[3/3] Fetching the selected pages...")
+    t2 = time.perf_counter()
+    fetched = fetch_pages([link.url for link in relevant], workers=workers)
+    timings["pages_s"] = time.perf_counter() - t2
 
-        raise RuntimeError(
-            "Could not scrape the company homepage."
-        )
-
-    homepage = PageContent(
-        url=website,
-        content=homepage_content
-    )
-
-    print(
-        "[2/4] Discovering website links..."
-    )
-
-    links = fetch_website_links(
-        website
-    )
-
-    print(
-        f"Found {len(links)} internal links."
-    )
-
-    print(
-        "\n[3/4] Selecting relevant company pages..."
-    )
-
-    selected_links = select_relevant_links(
-        company_name,
-        website,
-        links
-    )
-
-    # Limit the number of pages
-    selected_links = selected_links[
-        :MAX_RELEVANT_PAGES
-    ]
-
-    relevant_links = []
-
-    for item in selected_links:
-
-        url = item.get(
-            "url",
-            ""
-        )
-
-        link_type = item.get(
-            "type",
-            "company page"
-        )
-
-        reason = item.get(
-            "reason",
-            ""
-        )
-
-        if not url:
-            continue
-
-        # Only scrape URLs that were actually
-        # discovered on the company website.
-        if url not in links:
-            continue
-
-        relevant_links.append(
-            RelevantLink(
-                link_type=link_type,
-                url=url,
-                reason=reason
-            )
-        )
-
-    print(
-        f"Selected {len(relevant_links)} relevant pages."
-    )
-
-    for link in relevant_links:
-
-        print(
-            f"  - {link.link_type}: {link.url}"
-        )
-
-    print(
-        "\n[4/4] Scraping selected pages..."
-    )
-
-    pages = []
-
-    current_context_size = len(
-        homepage_content
-    )
-
-    for link in relevant_links:
-
-        # Keep total research context under control.
-        if current_context_size >= MAX_CONTEXT_CHARS:
+    pages: list[PageContent] = []
+    size = len(homepage.content)
+    for page in fetched:
+        if size >= MAX_CONTEXT_CHARS:
             break
-
-        content = fetch_website_contents(
-            link.url
-        )
-
-        if not content:
-            continue
-
-        remaining_chars = (
-            MAX_CONTEXT_CHARS
-            - current_context_size
-        )
-
-        content = content[
-            :remaining_chars
-        ]
-
-        pages.append(
-            PageContent(
-                url=link.url,
-                content=content
-            )
-        )
-
-        current_context_size += len(
-            content
-        )
+        content = page.content()[: MAX_CONTEXT_CHARS - size]
+        if content:
+            pages.append(PageContent(url=page.url, content=content))
+            size += len(content)
+    timings["total_s"] = time.perf_counter() - t0
 
     return CompanyResearch(
         company_name=company_name,
         website=website,
         homepage=homepage,
-        relevant_links=relevant_links,
-        pages=pages
+        relevant_links=relevant,
+        pages=pages,
+        discovered_links=len(home.links),
+        timings=timings,
     )

@@ -1,164 +1,138 @@
+"""LLM calls: link selection (structured JSON) and profile generation."""
+
+from __future__ import annotations
+
 import json
-from typing import Any
+import re
+from typing import Any, Callable
 
-from openai import OpenAI
-
-from config import (
-    LLM_MODEL,
-    OLLAMA_BASE_URL,
-)
+from config import LLM_MODEL, OLLAMA_BASE_URL
 from prompts import (
     BROCHURE_SYSTEM_PROMPT,
+    LINK_SYSTEM_PROMPT,
     build_brochure_user_prompt,
     build_link_user_prompt,
-    LINK_SYSTEM_PROMPT,
 )
 
+MAX_PROMPT_LINKS = 120
 
-# ---------------------------------------------------------
-# Ollama client
-# ---------------------------------------------------------
-
-ollama = OpenAI(
-    base_url=OLLAMA_BASE_URL,
-    api_key="ollama"
-)
+_client = None
 
 
-# ---------------------------------------------------------
-# Link selection
-# ---------------------------------------------------------
+def client():
+    """Create the OpenAI-compatible Ollama client on first use."""
+    global _client
+    if _client is None:
+        from openai import OpenAI
+        _client = OpenAI(base_url=OLLAMA_BASE_URL, api_key="ollama")
+    return _client
+
+
+def parse_links_json(text: str | None) -> list[dict[str, Any]] | None:
+    """Parse the link-selection answer.
+
+    Accepts a clean JSON object, JSON wrapped in prose or a ``` fence, or a
+    bare JSON list. Returns None when nothing parseable is found.
+    """
+    if not text:
+        return None
+    candidates = [text]
+    fenced = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
+    if fenced:
+        candidates.append(fenced.group(1))
+    start, end = text.find("{"), text.rfind("}")
+    if 0 <= start < end:
+        candidates.append(text[start:end + 1])
+    start, end = text.find("["), text.rfind("]")
+    if 0 <= start < end:
+        candidates.append(text[start:end + 1])
+    for candidate in candidates:
+        try:
+            data = json.loads(candidate)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(data, dict):
+            links = data.get("links")
+            if isinstance(links, list):
+                return links
+        if isinstance(data, list):
+            return data
+    return None
+
+
+def _chat(messages: list[dict], **kwargs) -> str:
+    response = client().chat.completions.create(
+        model=LLM_MODEL, messages=messages, **kwargs
+    )
+    return response.choices[0].message.content or ""
+
 
 def select_relevant_links(
     company_name: str,
     website: str,
-    links: list[str]
+    links: list[str],
+    chat: Callable[..., str] = _chat,
+    retries: int = 1,
+    prefilter: bool = True,
 ) -> list[dict[str, Any]]:
-    """
-    Ask Llama to select the most useful company pages.
+    """Ask the LLM to pick the most useful company pages (structured JSON).
 
-    Returns structured JSON data.
+    On an invalid answer the model is asked once more with the error; the
+    caller falls back to a keyword ranker if this still returns [].
     """
-
+    if prefilter:
+        # Junk pages never help; dropping them first also keeps the prompt
+        # inside a small local model's context window.
+        from selection import is_junk
+        links = [link for link in links if not is_junk(link)]
+    links = links[:MAX_PROMPT_LINKS]
     if not links:
         return []
+    messages = [
+        {"role": "system", "content": LINK_SYSTEM_PROMPT},
+        {"role": "user", "content": build_link_user_prompt(company_name, website, links)},
+    ]
+    for attempt in range(retries + 1):
+        answer = chat(messages, response_format={"type": "json_object"},
+                      temperature=0, max_tokens=1024)
+        parsed = parse_links_json(answer)
+        if parsed is not None:
+            return parsed
+        if attempt < retries:
+            messages += [
+                {"role": "assistant", "content": answer},
+                {"role": "user", "content": (
+                    "That was not valid JSON. Reply with only "
+                    '{"links": [{"type": ..., "url": ..., "reason": ...}]}.'
+                )},
+            ]
+    return []
 
-    user_prompt = build_link_user_prompt(
-        company_name,
-        website,
-        links
-    )
-
-    print(
-        f"Selecting relevant pages using {LLM_MODEL}..."
-    )
-
-    response = ollama.chat.completions.create(
-        model=LLM_MODEL,
-        messages=[
-            {
-                "role": "system",
-                "content": LINK_SYSTEM_PROMPT
-            },
-            {
-                "role": "user",
-                "content": user_prompt
-            }
-        ],
-        response_format={
-            "type": "json_object"
-        },
-        temperature=0
-    )
-
-    result = (
-        response
-        .choices[0]
-        .message
-        .content
-    )
-
-    try:
-
-        data = json.loads(
-            result
-        )
-
-        return data.get(
-            "links",
-            []
-        )
-
-    except json.JSONDecodeError:
-
-        print(
-            "Llama returned invalid JSON."
-        )
-
-        return []
-
-
-# ---------------------------------------------------------
-# Brochure generation
-# ---------------------------------------------------------
 
 def stream_brochure(
     company_name: str,
     website: str,
-    research_context: str
+    research_context: str,
+    echo: bool = True,
 ) -> str:
-    """
-    Generate the final CompanyLens profile
-    using streaming output.
-    """
-
-    user_prompt = build_brochure_user_prompt(
-        company_name,
-        website,
-        research_context
-    )
-
-    print(
-        f"\nGenerating company profile using {LLM_MODEL}...\n"
-    )
-
-    stream = ollama.chat.completions.create(
+    """Generate the company profile, streaming tokens to stdout."""
+    stream = client().chat.completions.create(
         model=LLM_MODEL,
         messages=[
-            {
-                "role": "system",
-                "content": BROCHURE_SYSTEM_PROMPT
-            },
-            {
-                "role": "user",
-                "content": user_prompt
-            }
+            {"role": "system", "content": BROCHURE_SYSTEM_PROMPT},
+            {"role": "user", "content": build_brochure_user_prompt(
+                company_name, website, research_context)},
         ],
         temperature=0.2,
-        stream=True
+        stream=True,
     )
-
-    response_text = ""
-
+    parts = []
     for chunk in stream:
-
-        content = (
-            chunk
-            .choices[0]
-            .delta
-            .content
-        )
-
+        content = chunk.choices[0].delta.content if chunk.choices else None
         if content:
-
-            print(
-                content,
-                end="",
-                flush=True
-            )
-
-            response_text += content
-
-    print("\n")
-
-    return response_text
+            if echo:
+                print(content, end="", flush=True)
+            parts.append(content)
+    if echo:
+        print("\n")
+    return "".join(parts)
